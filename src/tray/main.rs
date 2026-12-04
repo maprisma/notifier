@@ -416,7 +416,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if proxy
                         .call::<_, _, ()>(
                             "RegisterStatusNotifierItem",
-                            &(watcher_connection.unique_name().unwrap().as_str(),),
+                            &("io.github.ubruckhaus.CosmicMaprismaNotifier.Tray",),
                         )
                         .await
                         .is_ok()
