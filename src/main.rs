@@ -10,7 +10,7 @@ use maprisma_notifier::settings::{self, Settings};
 use maprisma_notifier::crash::{self, Crash};
 use maprisma_notifier::helpers::{self, Installed};
 use maprisma_notifier::skin;
-use maprisma_kit::{AppInfo, corners, look, shot, window_size};
+use maprisma_kit::{AppInfo, corners, look, shot, update, update_ui, window_size};
 mod window_mode;
 use std::process::Stdio;
 use std::sync::LazyLock;
@@ -29,6 +29,57 @@ use cosmic::{Element, theme};
 use serde_json::Value;
 
 const APP_ID: &str = "io.github.ubruckhaus.CosmicMaprismaNotifier";
+const UPDATE_APP_TRAY: update::UpdateApp = update::UpdateApp::new(
+    "notifier",
+    Some("maprisma/notifier"),
+    "Maprisma-Notifier",
+    env!("CARGO_PKG_VERSION"),
+)
+.with_catalog_id("notifier")
+.with_tray(true);
+const UPDATE_APP_WINDOW: update::UpdateApp = update::UpdateApp::new(
+    "notifier",
+    Some("maprisma/notifier"),
+    "Maprisma-Notifier",
+    env!("CARGO_PKG_VERSION"),
+)
+.with_catalog_id("notifier")
+.with_tray(false);
+
+const fn update_app_for(window_mode: bool) -> &'static update::UpdateApp {
+    if window_mode { &UPDATE_APP_WINDOW } else { &UPDATE_APP_TRAY }
+}
+
+struct UpdateState {
+    status: update::Status,
+    prefs: update::Prefs,
+    labels: update_ui::UpdateLabels,
+    menu_open: bool,
+    busy: bool,
+    progress: Option<update::Progress>,
+}
+
+impl Default for UpdateState {
+    fn default() -> Self {
+        Self {
+            status: update::Status {
+                current: env!("CARGO_PKG_VERSION").into(),
+                latest: None,
+                skipped: None,
+                compat: update::Compat::default(),
+                mode: update::InstallMode::Unknown,
+                checked_at: None,
+                action: update::Action::None,
+                error: None,
+            },
+            prefs: update::Prefs::default(),
+            labels: update_ui::UpdateLabels::default(),
+            menu_open: false,
+            busy: false,
+            progress: None,
+        }
+    }
+}
 const ICON: &str = "io.github.ubruckhaus.CosmicMaprismaNotifier-symbolic";
 const ICON_UNREAD: &str = "io.github.ubruckhaus.CosmicMaprismaNotifier-unread-symbolic";
 const ICON_DND: &str = "io.github.ubruckhaus.CosmicMaprismaNotifier-dnd-symbolic";
@@ -174,6 +225,7 @@ struct Notifier<const WINDOW_MODE: bool> {
     ticks: u32,
     // Details / Check with AI could not open a terminal: why.
     open_error: Option<String>,
+    updater: UpdateState,
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +265,7 @@ enum Message {
     Opened(Result<(), String>),
     Helpers(Vec<Installed>),
     OpenAiSettings,
+    Update(update_ui::UpdateMsg),
 }
 
 /// What Esc does (layout rule 5a): the innermost open thing first, then the window or popup.
@@ -380,20 +433,28 @@ impl<const WINDOW_MODE: bool> Notifier<WINDOW_MODE> {
         } else {
             dim(status_line(unread, self.dnd))
         };
-        row![
+        let mut header = row![
             icon::from_name(bar_icon(self.dnd, unread)).size(32).symbolic(true).icon(),
             column![text::title4(tr("Maprisma Notifier")), status].spacing(4),
             space::horizontal().width(Length::Fill),
-            // Settings at the header's right end, as in Maprisma Launcher.
-            cosmic::widget::tooltip(
-                button::icon(icon::from_name("emblem-system-symbolic").symbolic(true)).on_press(Message::ToggleSettings),
-                text::body(tr("Settings")),
-                cosmic::widget::tooltip::Position::Bottom,
-            ),
         ]
         .spacing(12)
-        .align_y(Alignment::Center)
-        .into()
+        .align_y(Alignment::Center);
+        if let Some(badge) = update_ui::header_button(
+            &self.updater.status,
+            self.updater.menu_open,
+            &self.updater.labels,
+            Message::Update,
+        ) {
+            header = header.push(badge);
+        }
+        // Settings at the header's right end, as in Maprisma Launcher.
+        header = header.push(cosmic::widget::tooltip(
+            button::icon(icon::from_name("emblem-system-symbolic").symbolic(true)).on_press(Message::ToggleSettings),
+            text::body(tr("Settings")),
+            cosmic::widget::tooltip::Position::Bottom,
+        ));
+        header.into()
     }
 
     fn dnd_row(&self) -> Element<'_, Message> {
@@ -619,6 +680,21 @@ impl<const WINDOW_MODE: bool> Notifier<WINDOW_MODE> {
         if self.setting_error {
             page = page.push(padded_control(text::body(tr("Could not save the setting."))));
         }
+        page = page.push(divider::horizontal::default());
+        page = page.push(padded_control(update_ui::settings_section(
+            &self.updater.status,
+            &self.updater.prefs,
+            self.updater.busy,
+            &self.updater.labels,
+            Message::Update,
+        )));
+        if let Some(ref progress) = self.updater.progress {
+            page = page.push(padded_control(update_ui::progress_view(
+                progress,
+                &self.updater.labels,
+                Message::Update,
+            )));
+        }
         let page = page.width(if self.window_mode { Length::Fill } else { Length::Fixed(POPUP_WIDTH) }).padding([0, 0, 8, 0]);
         scrollable(page).height(if self.window_mode { Length::Fill } else { Length::Shrink }).into()
     }
@@ -630,7 +706,26 @@ impl<const WINDOW_MODE: bool> Notifier<WINDOW_MODE> {
         if self.settings_open {
             return self.settings_page();
         }
-        let top = column![self.header(), divider::horizontal::default(), self.dnd_row(), divider::horizontal::default()].spacing(8);
+        let mut top = column![self.header()].spacing(8);
+        if self.updater.menu_open {
+            top = top.push(update_ui::header_menu(
+                &self.updater.status,
+                self.updater.busy,
+                &self.updater.labels,
+                Message::Update,
+            ));
+        }
+        if let Some(ref progress) = self.updater.progress {
+            top = top.push(update_ui::progress_view(
+                progress,
+                &self.updater.labels,
+                Message::Update,
+            ));
+        }
+        top = top
+            .push(divider::horizontal::default())
+            .push(self.dnd_row())
+            .push(divider::horizontal::default());
         let top = container(top).padding([12, 16, 4, 16]).width(Length::Fill);
         let list = scrollable(container(self.history_view()).padding([4, 8]).width(Length::Fill));
         let list: Element<Message> = if self.window_mode {
@@ -748,6 +843,13 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Notifier<WINDOW_MODE> {
             // Hyprland: back where the user left it (the tray rule first puts it under the bar).
             window_size::restore_position(window_size::parse_position(read_pref(window_size::POSITION_KEY).as_ref()), window_start_size());
         }
+        let uapp = update_app_for(app.window_mode);
+        app.updater.status = update::load_status(uapp);
+        app.updater.prefs = update::prefs(uapp);
+        let update_check = Task::perform(update_ui::check_if_due(uapp, false), |res| match res {
+            Some(status) => cosmic::Action::App(Message::Update(update_ui::UpdateMsg::CheckFinished(status))),
+            None => cosmic::Action::None,
+        });
         let task = if app.window_mode {
             app.set_header_title(tr("Maprisma Notifier"));
             let id = app.core.main_window_id().unwrap();
@@ -756,9 +858,10 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Notifier<WINDOW_MODE> {
                 app.set_window_title(tr("Maprisma Notifier"), id),
                 skin::apply_window_theme(&app.settings.skin, &app.settings.corners),
                 load_helpers(),
+                update_check,
             ])
         } else {
-            load_helpers()
+            Task::batch([load_helpers(), update_check])
         };
         (app, task)
     }
@@ -923,7 +1026,7 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Notifier<WINDOW_MODE> {
                 match esc_step(
                     self.shot.open(),
                     self.confirm_clear,
-                    self.language_open || self.corners_open || self.skin_open,
+                    self.language_open || self.corners_open || self.skin_open || self.updater.menu_open,
                     self.settings_open,
                     shown,
                 ) {
@@ -933,6 +1036,7 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Notifier<WINDOW_MODE> {
                         self.language_open = false;
                         self.corners_open = false;
                         self.skin_open = false;
+                        self.updater.menu_open = false;
                     }
                     EscStep::Back => self.settings_open = false,
                     // Like the window's own close (the tray keeps running); the popup like a click on the icon.
@@ -953,6 +1057,7 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Notifier<WINDOW_MODE> {
                 self.language_open = false;
                 self.corners_open = false;
                 self.skin_open = false;
+                self.updater.menu_open = false;
             }
             Message::ToggleCorners => {
                 self.corners_open = !self.corners_open;
@@ -1039,6 +1144,98 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Notifier<WINDOW_MODE> {
                     )),
                     focus,
                 ]);
+            }
+            Message::Update(msg) => {
+                let uapp = update_app_for(self.window_mode);
+                match msg {
+                    update_ui::UpdateMsg::ToggleMenu => {
+                        self.updater.menu_open = !self.updater.menu_open;
+                    }
+                    update_ui::UpdateMsg::Check => {
+                        if !self.updater.busy {
+                            self.updater.busy = true;
+                            self.updater.progress = Some(update::Progress::Checking);
+                            return Task::perform(update_ui::check_if_due(uapp, true), move |res| {
+                                let status = res.unwrap_or_else(|| update::load_status(uapp));
+                                cosmic::Action::App(Message::Update(update_ui::UpdateMsg::CheckFinished(status)))
+                            });
+                        }
+                    }
+                    update_ui::UpdateMsg::UpdateNow => {
+                        if !self.updater.busy {
+                            self.updater.busy = true;
+                            self.updater.menu_open = false;
+                            self.updater.progress = Some(update::Progress::Downloading { got: 0, total: None });
+                            return update_ui::run_update_task(uapp, |m| cosmic::Action::App(Message::Update(m)));
+                        }
+                    }
+                    update_ui::UpdateMsg::UpdateViaSettings => {
+                        self.updater.menu_open = false;
+                        if let Err(err) = update::launch_settings_update(uapp.id) {
+                            self.updater.progress = Some(update::Progress::Failed(err.to_string()));
+                        }
+                    }
+                    update_ui::UpdateMsg::OpenReleaseNotes => {
+                        self.updater.menu_open = false;
+                        let url = self
+                            .updater
+                            .status
+                            .latest
+                            .as_ref()
+                            .map(|r| r.release_url.clone())
+                            .or_else(|| uapp.validated_repo().map(|r| format!("https://github.com/{r}/releases")));
+                        if let Some(url) = url
+                            && let Err(err) = update::open_url(&url)
+                        {
+                            self.updater.progress = Some(update::Progress::Failed(err.to_string()));
+                        }
+                    }
+                    update_ui::UpdateMsg::OpenSettings => {
+                        self.updater.menu_open = false;
+                        self.settings_open = true;
+                        self.language_open = false;
+                        self.corners_open = false;
+                        self.skin_open = false;
+                    }
+                    update_ui::UpdateMsg::SetSchedule(schedule) => {
+                        self.updater.prefs.schedule = schedule;
+                        let _ = update::set_prefs(uapp, self.updater.prefs);
+                    }
+                    update_ui::UpdateMsg::SetCompat(on) => {
+                        self.updater.prefs.compat = on;
+                        let _ = update::set_prefs(uapp, self.updater.prefs);
+                    }
+                    update_ui::UpdateMsg::CheckFinished(status) => {
+                        self.updater.status = status;
+                        self.updater.busy = false;
+                        if matches!(self.updater.progress, Some(update::Progress::Checking)) {
+                            self.updater.progress = None;
+                        }
+                    }
+                    update_ui::UpdateMsg::Progress(progress) => {
+                        self.updater.progress = Some(progress);
+                    }
+                    update_ui::UpdateMsg::UpdateFinished(res) => {
+                        self.updater.busy = false;
+                        match res {
+                            Ok(restart) => {
+                                self.updater.progress = Some(update::Progress::Restarting);
+                                if let Err(err) = update::relaunch(&restart) {
+                                    self.updater.progress = Some(update::Progress::Failed(err.to_string()));
+                                } else {
+                                    self.save_size(true);
+                                    return cosmic::iced::exit();
+                                }
+                            }
+                            Err(reason) => {
+                                self.updater.progress = Some(update::Progress::Failed(reason));
+                            }
+                        }
+                    }
+                    update_ui::UpdateMsg::DismissError => {
+                        self.updater.progress = None;
+                    }
+                }
             }
         }
         Task::none()
