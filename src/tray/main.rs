@@ -3,6 +3,7 @@
 //! left click toggles the window, middle click do not disturb, right click the menu. It keeps
 //! the recorder running (maprisma-notifier-recorder ends with it).
 mod model;
+mod watch;
 use maprisma_notifier::i18n::{tr, set_language, language_options};
 use model::Action;
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -304,13 +305,13 @@ async fn window_action(toggle: bool, connection: &Connection) {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Ok(mut child) =
-            std::process::Command::new(exe.with_file_name("maprisma-notifier"))
+            tokio::process::Command::new(exe.with_file_name("maprisma-notifier"))
                 .arg("--window")
                 .spawn()
         {
             STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
-            std::thread::spawn(move || {
-                let _ = child.wait();
+            tokio::spawn(async move {
+                let _ = child.wait().await;
                 STARTED.store(false, std::sync::atomic::Ordering::Relaxed);
             });
         }
@@ -339,11 +340,17 @@ async fn refresh(state: &Shared, connection: &Connection, force_menu: bool) -> z
     Ok(())
 }
 fn open_manager() {
-    if let Ok(mut child) = std::process::Command::new("maprisma-settings").args(["--page", "notifications"]).stdin(std::process::Stdio::null()).spawn() {
-        std::thread::spawn(move || {
-            let _ = child.wait();
+    if let Ok(mut child) = tokio::process::Command::new("maprisma-settings").args(["--page", "notifications"]).stdin(std::process::Stdio::null()).spawn() {
+        tokio::spawn(async move {
+            let _ = child.wait().await;
         });
     }
+}
+/// Minutes since the epoch: the do-not-disturb schedule changes at most once a minute.
+fn current_minute() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / 60)
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -387,51 +394,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // This tray's recorder (history, do not disturb); it ends with the tray.
     maprisma_notifier::recorder::supervise();
-    // Checking the unique owner also handles Plasma starting after us and watcher restarts.
-    let watcher_connection = connection.clone();
-    tokio::spawn(async move {
-        let mut registered = String::new();
-        loop {
-            let dbus = zbus::fdo::DBusProxy::new(&watcher_connection).await;
-            let owner = match dbus {
-                Ok(p) => p
-                    .get_name_owner("org.kde.StatusNotifierWatcher".try_into().unwrap())
-                    .await
-                    .ok()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default(),
-                Err(_) => String::new(),
-            };
-            if owner.is_empty() {
-                registered.clear();
-            } else if owner != registered {
-                if let Ok(proxy) = zbus::Proxy::new(
-                    &watcher_connection,
-                    owner.as_str(),
-                    "/StatusNotifierWatcher",
-                    "org.kde.StatusNotifierWatcher",
-                )
-                .await
-                {
-                    if proxy
-                        .call::<_, _, ()>(
-                            "RegisterStatusNotifierItem",
-                            &("io.github.ubruckhaus.CosmicMaprismaNotifier.Tray",),
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        registered = owner;
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    });
+    // Registers now and again whenever a StatusNotifierWatcher appears (Plasma starting after
+    // us, panel or shell restarts), driven by NameOwnerChanged instead of polling.
+    tokio::spawn(watch::keep_registered(connection.clone(), "io.github.ubruckhaus.CosmicMaprismaNotifier.Tray"));
+    // Settings and history are read again only when one of the files changed, or once a
+    // minute for the do-not-disturb schedule; a stat of both every 2 s otherwise.
+    let mut files = [
+        watch::FileStamp::new(maprisma_notifier::paths::settings_file()),
+        watch::FileStamp::new(maprisma_notifier::paths::history_file()),
+    ];
+    let mut minute = current_minute();
     let mut tick = tokio::time::interval(Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            _ = tick.tick() => refresh(&state, &connection, false).await?,
+            _ = tick.tick() => {
+                let changed = files.iter_mut().fold(false, |any, file| file.changed() | any);
+                let now = current_minute();
+                if changed || now != minute {
+                    minute = now;
+                    refresh(&state, &connection, false).await?;
+                }
+            }
             Some(action) = rx.recv() => {
                 match action {
                     Action::Language(index) => {

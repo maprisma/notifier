@@ -33,3 +33,4 @@ features = ["applet", "applet-token", "dbus-config", "multi-window", "tokio", "w
 
 [profile.release]
 lto = "thin"
+strip = true
