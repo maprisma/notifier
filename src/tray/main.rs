@@ -346,6 +346,12 @@ fn open_manager() {
         });
     }
 }
+/// Whether this tick refreshes, and whether the next one must refresh again: i18n caches
+/// the language for 1 s, so a refresh right after the settings changed may still show the
+/// old one; the next tick (2 s later) shows the new one.
+fn plan(settings_changed: bool, history_changed: bool, minute_changed: bool, recheck: bool) -> (bool, bool) {
+    (settings_changed || history_changed || minute_changed || recheck, settings_changed)
+}
 /// Minutes since the epoch: the do-not-disturb schedule changes at most once a minute.
 fn current_minute() -> u64 {
     std::time::SystemTime::now()
@@ -404,14 +410,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         watch::FileStamp::new(maprisma_notifier::paths::history_file()),
     ];
     let mut minute = current_minute();
+    let mut recheck = false;
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                let changed = files.iter_mut().fold(false, |any, file| file.changed() | any);
+                let settings_changed = files[0].changed();
+                let history_changed = files[1].changed();
                 let now = current_minute();
-                if changed || now != minute {
+                let (now_refresh, next) = plan(settings_changed, history_changed, now != minute, recheck);
+                recheck = next;
+                if now_refresh {
                     minute = now;
                     refresh(&state, &connection, false).await?;
                 }
@@ -446,6 +456,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_settings_change_is_shown_again_after_the_language_cache() {
+        // i18n keeps the language for 1 s: a changed settings file refreshes now and once
+        // more on the next tick (2 s later), when that cache has surely expired.
+        assert_eq!(plan(true, false, false, false), (true, true));
+        assert_eq!(plan(false, false, false, true), (true, false));
+        assert_eq!(plan(false, true, false, false), (true, false));
+        assert_eq!(plan(false, false, true, false), (true, false));
+        assert_eq!(plan(false, false, false, false), (false, false));
+    }
     #[test]
     fn dbus_layout_signature_and_depth() {
         maprisma_notifier::paths::test_roots();
