@@ -10,7 +10,6 @@ Icon=io.github.ubruckhaus.CosmicMaprismaNotifier-symbolic
 NoDisplay=true
 X-CosmicApplet=true
 X-HostWaylandDisplay=true
-X-CosmicHoverPopup=Auto
 X-OverflowPriority=10
 Name[de]=Maprisma Notifier
 Comment[de]=Verlauf der Benachrichtigungen, ungelesene Anzahl und Nicht stören
