@@ -317,24 +317,31 @@ async fn window_action(toggle: bool, connection: &Connection) {
         }
     }
 }
+/// Which SNI signals a refresh sends: the icon when it changed; the tooltip when what it
+/// shows changed, or when the menu changed (the language may have changed, and hosts keep
+/// the old tooltip text until NewToolTip).
+fn signals(old: &model::Shown, new: &model::Shown, menu_changed: bool) -> (bool, bool) {
+    (model::icon(old) != model::icon(new), old != new || menu_changed)
+}
 /// Shows the new state: icon, tooltip and the menu (its check mark, Clear all) when changed.
 async fn refresh(state: &Shared, connection: &Connection, force_menu: bool) -> zbus::Result<()> {
     let shown = model::shown();
     let mut s = state.lock().await;
     let menu = model::menu(&shown);
-    if force_menu || s.menu != menu {
+    let menu_changed = force_menu || s.menu != menu;
+    if menu_changed {
         s.menu = menu;
         s.revision += 1;
         Menu::layout_updated(&SignalEmitter::new(connection, "/MenuBar")?, s.revision, 0).await?;
     }
-    if s.shown != shown {
-        let icon = model::icon(&s.shown) != model::icon(&shown);
-        s.shown = shown;
-        drop(s);
-        let emitter = SignalEmitter::new(connection, "/StatusNotifierItem")?;
-        if icon {
-            Tray::new_icon(&emitter).await?;
-        }
+    let (icon, tooltip) = signals(&s.shown, &shown, menu_changed);
+    s.shown = shown;
+    drop(s);
+    let emitter = SignalEmitter::new(connection, "/StatusNotifierItem")?;
+    if icon {
+        Tray::new_icon(&emitter).await?;
+    }
+    if tooltip {
         Tray::new_tool_tip(&emitter).await?;
     }
     Ok(())
@@ -456,6 +463,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_new_language_also_renews_the_tooltip() {
+        let shown = model::Shown::default();
+        assert_eq!(signals(&shown, &shown, true), (false, true));
+        assert_eq!(signals(&shown, &shown, false), (false, false));
+        let unread = model::Shown { unread: 2, any: true, ..Default::default() };
+        assert_eq!(signals(&shown, &unread, false), (true, true));
+    }
     #[test]
     fn a_settings_change_is_shown_again_after_the_language_cache() {
         // i18n keeps the language for 1 s: a changed settings file refreshes now and once
