@@ -14,15 +14,16 @@ use maprisma_kit::{AppInfo, corners, look, shot, update, update_ui, window_size}
 mod window_mode;
 use std::process::Stdio;
 use std::sync::LazyLock;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 use cosmic::app::{Core, Task};
 use cosmic::applet::cosmic_panel_config::PanelAnchor;
 use cosmic::applet::{menu_button, padded_control};
+use cosmic::iced::futures::SinkExt;
+use cosmic::iced::futures::channel::mpsc;
 use cosmic::iced::platform_specific::shell::wayland::commands::popup::destroy_popup;
 use cosmic::iced::widget::{container as iced_container, text as iced_text};
-use cosmic::iced::{Alignment, Background, Border, Color, Length, Rectangle, Subscription, window};
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Rectangle, Subscription, stream, window};
 use cosmic::widget::rectangle_tracker::{RectangleTracker, RectangleUpdate, rectangle_tracker_subscription};
 use cosmic::widget::{Id, autosize, button, column, container, divider, icon, mouse_area, row, scrollable, space, text};
 use cosmic::{Element, theme};
@@ -223,8 +224,9 @@ struct Notifier<const WINDOW_MODE: bool> {
     tracker: Option<RectangleTracker<u32>>,
     entries: Vec<Entry>,
     settings: Settings,
-    history_stamp: Option<(SystemTime, u64)>,
-    settings_stamp: Option<(SystemTime, u64)>,
+    history_stamp: FileStamp,
+    settings_stamp: FileStamp,
+    shared_ai_stamp: FileStamp,
     dnd: bool,
     confirm_clear: bool,
     language_open: bool,
@@ -251,11 +253,12 @@ struct Notifier<const WINDOW_MODE: bool> {
 #[derive(Debug, Clone)]
 enum Message {
     Tick,
+    LookRefreshed(bool),
     SaveSize,
     TogglePopup,
     CloseRequested(window::Id),
     Rectangle(RectangleUpdate<u32>),
-    CheckClose,
+    WindowClose,
     SetDnd(bool),
     ToggleDnd,
     MarkRead(String),
@@ -369,9 +372,12 @@ fn helper_label(installed: &[Installed], choice: &str) -> String {
     }
 }
 
-fn stamp(path: &std::path::Path) -> Option<(SystemTime, u64)> {
+type FileStamp = Option<(u64, u64, u64, SystemTime)>;
+
+fn stamp(path: &std::path::Path) -> FileStamp {
+    use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
+    Some((meta.dev(), meta.ino(), meta.size(), meta.modified().ok()?))
 }
 
 // Opens a page of Maprisma Settings (Notifications: the full settings; AI: the helper), without
@@ -400,6 +406,7 @@ impl<const WINDOW_MODE: bool> Notifier<WINDOW_MODE> {
     /// (the schedule moves with the clock). Returns whether the look must be set again.
     fn reload(&mut self, force: bool) -> bool {
         let mut restyle = false;
+        let mut ai_changed = force;
         let settings_stamp = stamp(&maprisma_notifier::paths::settings_file());
         if force || settings_stamp != self.settings_stamp {
             self.settings_stamp = settings_stamp;
@@ -411,12 +418,22 @@ impl<const WINDOW_MODE: bool> Notifier<WINDOW_MODE> {
             if fresh.skin != self.settings.skin {
                 restyle = true;
             }
+            if fresh.ai_helper != self.settings.ai_helper {
+                ai_changed = true;
+            }
             self.settings = fresh;
         }
         let history_stamp = stamp(&maprisma_notifier::paths::history_file());
         if force || history_stamp != self.history_stamp {
             self.history_stamp = history_stamp;
             self.entries = history::load();
+        }
+        if self.window_mode || self.popup.is_some() {
+            let shared_stamp = stamp(&maprisma_notifier::shared_ai::file());
+            if ai_changed || shared_stamp != self.shared_ai_stamp {
+                self.shared_ai_stamp = shared_stamp;
+                self.shared_helper = maprisma_notifier::shared_ai::choice(&self.settings.ai_helper);
+            }
         }
         self.dnd = settings::effective_dnd(&self.settings, settings::local_minutes());
         restyle
@@ -881,7 +898,7 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Notifier<WINDOW_MODE> {
                 update_check,
             ])
         } else {
-            Task::batch([load_helpers(), update_check])
+            update_check
         };
         (app, task)
     }
@@ -910,7 +927,20 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Notifier<WINDOW_MODE> {
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![cosmic::iced::time::every(Duration::from_secs(2)).map(|_| Message::Tick)];
         if self.window_mode {
-            subscriptions.push(cosmic::iced::time::every(Duration::from_millis(150)).map(|_| Message::CheckClose));
+            subscriptions.push(Subscription::run_with("window-close", |_| {
+                stream::channel(1, |mut output: mpsc::Sender<Message>| async move {
+                    let mut rx = window_mode::subscribe_close();
+                    loop {
+                        if *rx.borrow_and_update() {
+                            let _ = output.send(Message::WindowClose).await;
+                            break;
+                        }
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+            }));
             if self.resize.waiting() {
                 subscriptions.push(cosmic::iced::time::every(Duration::from_millis(100)).map(|_| Message::SaveSize));
             }
@@ -939,17 +969,26 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Notifier<WINDOW_MODE> {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tick => {
-                // The helpers once a minute (one may have been installed or removed).
-                self.ticks = self.ticks.wrapping_add(1);
-                let helpers = if self.ticks.is_multiple_of(30) { load_helpers() } else { Task::none() };
-                self.shared_helper = maprisma_notifier::shared_ai::choice(&self.settings.ai_helper);
-                let mut restyle = self.reload(false);
-                // The desktop's colours and corners (Maprisma Theme can change them any time).
-                restyle |= look::refresh();
-                if restyle && self.window_mode {
-                    return Task::batch([helpers, skin::apply_window_theme(&self.settings.skin, &self.settings.corners)]);
+                // Reload settings and history only when their file stamps changed (needed for the bar icon).
+                let restyle = self.reload(false);
+                if !(self.window_mode || self.popup.is_some()) {
+                    return Task::none();
                 }
-                return helpers;
+                // The helpers once a minute and desktop look off the UI thread, only while open.
+                self.ticks = self.ticks.wrapping_add(1);
+                let mut tasks = vec![look::refresh_task(Message::LookRefreshed)];
+                if self.ticks.is_multiple_of(30) {
+                    tasks.push(load_helpers());
+                }
+                if restyle && self.window_mode {
+                    tasks.push(skin::apply_window_theme(&self.settings.skin, &self.settings.corners));
+                }
+                return Task::batch(tasks);
+            }
+            Message::LookRefreshed(changed) => {
+                if changed && self.window_mode {
+                    return skin::apply_window_theme(&self.settings.skin, &self.settings.corners);
+                }
             }
             Message::CrashDetails(found) => {
                 return off_thread(move || crash::open_details(&found).map_err(open_error_text), Message::Opened);
@@ -1114,11 +1153,9 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Notifier<WINDOW_MODE> {
                     return skin::apply_window_theme(choice, &self.settings.corners);
                 }
             }
-            Message::CheckClose => {
-                if window_mode::CLOSE.load(Ordering::Relaxed) {
-                    self.save_size(true);
-                    return cosmic::iced::exit();
-                }
+            Message::WindowClose => {
+                self.save_size(true);
+                return cosmic::iced::exit();
             }
             Message::SaveSize => self.save_size(false),
             Message::Rectangle(update) => match update {

@@ -1,10 +1,17 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-pub static CLOSE: AtomicBool = AtomicBool::new(false);
+use std::sync::LazyLock;
+use tokio::sync::watch;
+
+static CLOSE: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
+
+pub fn subscribe_close() -> watch::Receiver<bool> {
+    CLOSE.subscribe()
+}
+
 struct Window;
 #[zbus::interface(name = "io.github.ubruckhaus.Notifier.Window")]
 impl Window {
     fn close(&self) {
-        CLOSE.store(true, Ordering::Relaxed);
+        let _ = CLOSE.send_replace(true);
     }
 }
 /// Tells the open window to close (a second `--window` start toggles, as the tray does).
@@ -42,6 +49,7 @@ mod tests {
     async fn single_instance_and_close() {
         let first = claim().await.unwrap().unwrap();
         assert!(claim().await.unwrap().is_none());
+        let rx = subscribe_close();
         let client = zbus::Connection::session().await.unwrap();
         let proxy = zbus::Proxy::new(
             &client,
@@ -52,8 +60,8 @@ mod tests {
         .await
         .unwrap();
         proxy.call::<_, _, ()>("Close", &()).await.unwrap();
-        assert!(CLOSE.load(Ordering::Relaxed));
-        CLOSE.store(false, Ordering::Relaxed);
+        assert!(*rx.borrow());
+        let _ = CLOSE.send_replace(false);
         drop(first);
     }
 }
