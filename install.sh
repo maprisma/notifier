@@ -61,6 +61,8 @@ Categories=System;Utility;
 DESKTOP
 # KDE and Hyprland (its session starts XDG autostart through hyprland-session.target, like the
 # other Maprisma trays); COSMIC has the applet.
+# A tray the user hid (Maprisma Settings › Bar adds Hidden=true) stays hidden.
+hidden=0; grep -qsx Hidden=true "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$id.Tray.desktop" && hidden=1
 cat > "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$id.Tray.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
@@ -77,5 +79,6 @@ Icon=$id-symbolic
 Terminal=false
 OnlyShowIn=KDE;Hyprland;
 DESKTOP
+if (( hidden )); then echo Hidden=true >> "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$id.Tray.desktop"; fi
 gtk-update-icon-cache -q -t "$data/icons/hicolor" 2>/dev/null || true
 echo "Installed. Add “Maprisma Notifier” in COSMIC Settings › Desktop › Panel › Applets."
