@@ -113,7 +113,7 @@ pub fn parse(value: &Value) -> Settings {
         show_count: flag("show_count", d.show_count),
         language: language.into(),
         corners: maprisma_kit::corners::normalize(value.get("corners").and_then(Value::as_str).unwrap_or("")).into(),
-        skin: crate::skin::normalize_skin(value.get(crate::skin::SKIN_KEY).and_then(Value::as_str).unwrap_or("")).into(),
+        skin: maprisma_kit::skin::normalize(value.get(maprisma_kit::skin::KEY).and_then(Value::as_str).unwrap_or("")).into(),
         screenshot_key: flag("screenshot_key", d.screenshot_key),
         notify_crashes: flag("notify_crashes", d.notify_crashes),
         ai_helper: value.get("ai_helper").and_then(Value::as_str).filter(|h| crate::helpers::valid_setting(h)).unwrap_or(&d.ai_helper).into(),

@@ -9,7 +9,7 @@ use maprisma_notifier::i18n::{language_options, read_pref, set_language, tr, trf
 use maprisma_notifier::settings::{self, Settings};
 use maprisma_notifier::crash::{self, Crash};
 use maprisma_notifier::helpers::{self, Installed};
-use maprisma_notifier::skin;
+use maprisma_kit::skin;
 use maprisma_kit::{AppInfo, corners, look, shot, update, update_ui, window_size};
 mod window_mode;
 use std::process::Stdio;
@@ -462,10 +462,10 @@ impl<const WINDOW_MODE: bool> Notifier<WINDOW_MODE> {
 
     fn header(&self) -> Element<'_, Message> {
         let unread = self.unread();
-        let status: Element<Message> = if skin::skin_style(&self.settings.skin).is_some() {
+        let status: Element<Message> = if skin::style(&self.settings.skin).is_some() {
             container(dim(status_line(unread, self.dnd)))
                 .padding([2, 8])
-                .class(skin::pill_style(&self.settings.skin))
+                .class(skin::pill(&self.settings.skin))
                 .into()
         } else {
             dim(status_line(unread, self.dnd))
@@ -507,11 +507,11 @@ impl<const WINDOW_MODE: bool> Notifier<WINDOW_MODE> {
         let content = row![words, space::horizontal().width(Length::Fill), cosmic::widget::toggler(self.settings.dnd).on_toggle(Message::SetDnd)]
             .spacing(12)
             .align_y(Alignment::Center);
-        if skin::skin_style(&self.settings.skin).is_some() {
+        if skin::style(&self.settings.skin).is_some() {
             container(content)
                 .width(Length::Fill)
                 .padding([8, 12])
-                .class(skin::sub_card_style(&self.settings.skin))
+                .class(skin::sub_card(&self.settings.skin))
                 .into()
         } else {
             content.into()
@@ -539,7 +539,7 @@ impl<const WINDOW_MODE: bool> Notifier<WINDOW_MODE> {
     }
 
     fn history_view(&self) -> Element<'_, Message> {
-        let skinned = skin::skin_style(&self.settings.skin).is_some();
+        let skinned = skin::style(&self.settings.skin).is_some();
         let groups = history::by_app(&self.entries, &self.settings.hidden_apps);
         if groups.is_empty() {
             // Empty state: message, a muted line, one action.
@@ -556,7 +556,7 @@ impl<const WINDOW_MODE: bool> Notifier<WINDOW_MODE> {
             .padding([24, 16])
             .align_x(Alignment::Center);
             return if skinned {
-                container(empty.class(skin::card_style(&self.settings.skin)))
+                container(empty.class(skin::card(&self.settings.skin)))
                     .width(Length::Fill)
                     .padding([8, 4])
                     .into()
@@ -587,7 +587,7 @@ impl<const WINDOW_MODE: bool> Notifier<WINDOW_MODE> {
                     container(group)
                         .width(Length::Fill)
                         .padding([8, 6])
-                        .class(skin::card_style(&self.settings.skin)),
+                        .class(skin::card(&self.settings.skin)),
                 );
             } else {
                 list = list.push(group);
@@ -609,12 +609,12 @@ impl<const WINDOW_MODE: bool> Notifier<WINDOW_MODE> {
                 .spacing(8),
             ]
             .spacing(8);
-            if skin::skin_style(&self.settings.skin).is_some() {
+            if skin::style(&self.settings.skin).is_some() {
                 actions = actions.push(padded_control(
                     container(confirm)
                         .width(Length::Fill)
                         .padding([10, 12])
-                        .class(skin::sub_card_style(&self.settings.skin)),
+                        .class(skin::sub_card(&self.settings.skin)),
                 ));
             } else {
                 actions = actions.push(padded_control(confirm));
@@ -688,14 +688,14 @@ impl<const WINDOW_MODE: bool> Notifier<WINDOW_MODE> {
             ]
             .spacing(2)
             .into(),
-            choice(skin::skin_label(&self.settings.skin), self.skin_open, Message::ToggleSkin),
+            choice(skin::label(&self.settings.skin, tr), self.skin_open, Message::ToggleSkin),
         ));
         if self.skin_open {
             for skin_id in skin::SKINS {
-                let name = skin::skin_label(skin_id);
+                let name = skin::label(skin_id, tr);
                 let label = if self.settings.skin == skin_id { format!("✓ {name}") } else { name };
-                let row_inner: Element<Message> = if let Some(st) = skin::skin_style(skin_id) {
-                    row![skin::swatch(st.accent, 10.0), text::body(label)]
+                let row_inner: Element<Message> = if let Some(st) = skin::style(skin_id) {
+                    row![skin::swatch(st.accent, 10.0, skin::SwatchShape::Pill), text::body(label)]
                         .spacing(8)
                         .align_y(Alignment::Center)
                         .into()
@@ -787,8 +787,8 @@ impl<const WINDOW_MODE: bool> Notifier<WINDOW_MODE> {
             save_error_template: tr("The screenshot could not be saved: {0}"),
             note_error_template: tr("The note could not be saved: {0}"),
         };
-        let card_class = if skin::skin_style(&self.settings.skin).is_some() {
-            skin::card_style(&self.settings.skin)
+        let card_class = if skin::style(&self.settings.skin).is_some() {
+            skin::card(&self.settings.skin)
         } else {
             theme::Container::Card
         };
@@ -893,7 +893,7 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Notifier<WINDOW_MODE> {
             // The desktop's or skin's theme for the whole window (title bar too), see look.rs.
             Task::batch([
                 app.set_window_title(tr("Maprisma Notifier"), id),
-                skin::apply_window_theme(&app.settings.skin, &app.settings.corners),
+                skin::set_app_theme(&app.settings.skin, &app.settings.corners),
                 load_helpers(),
                 update_check,
             ])
@@ -908,7 +908,7 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Notifier<WINDOW_MODE> {
     fn system_theme_update(&mut self, _keys: &[&'static str], new_theme: &cosmic::cosmic_theme::Theme) -> Task<Message> {
         let _ = corners::system_theme_update::<Message>(&self.settings.corners, new_theme, false);
         if WINDOW_MODE {
-            skin::apply_window_theme(&self.settings.skin, &self.settings.corners)
+            skin::set_app_theme(&self.settings.skin, &self.settings.corners)
         } else {
             Task::none()
         }
@@ -981,13 +981,13 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Notifier<WINDOW_MODE> {
                     tasks.push(load_helpers());
                 }
                 if restyle && self.window_mode {
-                    tasks.push(skin::apply_window_theme(&self.settings.skin, &self.settings.corners));
+                    tasks.push(skin::set_app_theme(&self.settings.skin, &self.settings.corners));
                 }
                 return Task::batch(tasks);
             }
             Message::LookRefreshed(changed) => {
                 if changed && self.window_mode {
-                    return skin::apply_window_theme(&self.settings.skin, &self.settings.corners);
+                    return skin::set_app_theme(&self.settings.skin, &self.settings.corners);
                 }
             }
             Message::CrashDetails(found) => {
@@ -1133,7 +1133,7 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Notifier<WINDOW_MODE> {
                 corners::set_current(choice);
                 self.corners_open = false;
                 if self.window_mode {
-                    return skin::apply_window_theme(&self.settings.skin, choice);
+                    return skin::set_app_theme(&self.settings.skin, choice);
                 }
             }
             Message::ToggleSkin => {
@@ -1142,15 +1142,15 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Notifier<WINDOW_MODE> {
                 self.corners_open = false;
             }
             Message::Skin(choice) => {
-                let choice = skin::normalize_skin(&choice);
+                let choice = skin::normalize(&choice);
                 // "Native" is the default: no key in settings.json.
                 let value = (choice != "native").then(|| Value::from(choice));
-                self.setting_error = write_pref(skin::SKIN_KEY, value).is_err();
+                self.setting_error = write_pref(skin::KEY, value).is_err();
                 self.reload(true);
                 self.settings.skin = choice.to_string();
                 self.skin_open = false;
                 if self.window_mode {
-                    return skin::apply_window_theme(choice, &self.settings.corners);
+                    return skin::set_app_theme(choice, &self.settings.corners);
                 }
             }
             Message::WindowClose => {
