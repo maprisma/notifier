@@ -6,10 +6,14 @@ icons, data/helpers.json, and AppRun, then packs it with the pinned appimagetool
 downloads while building):
 
     packaging/build-appimage.py [--tool <appimagetool>] [--runtime <runtime-x86_64>] [--skip-build]
+
+The AppDir top (desktop entry, icon, .DirIcon, AppRun), appimagetool and the checksum are done by
+packaging/appimage.py, a byte-identical copy of maprisma-kit-rs tools/appimage.py (never edit it here:
+the kit's tools/check-appimage.py compares the copies, `--write` refreshes them); this script builds
+the binaries and lays out usr/. The AppRun text stays here: it puts only usr/bin on PATH (no
+XDG_DATA_DIRS), which the shared apprun() does not write.
 """
 import argparse
-import hashlib
-import os
 import shutil
 import subprocess
 import sys
@@ -18,13 +22,12 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.dont_write_bytecode = True  # no packaging/__pycache__ from the import below
+import appimage  # noqa: E402  (packaging/appimage.py)
+
 APP_ID = 'io.github.ubruckhaus.CosmicMaprismaNotifier'
 DESKTOP_ID = f'{APP_ID}.Window'
-TOOL = Path.home() / 'Applications/appimagetool-1.9.1-x86_64.AppImage'
-TOOL_SHA = 'ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0'
-RUNTIME = Path.home() / 'Applications/appimage-runtime-20251108-x86_64'
-RUNTIME_SHA = '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d'
-
 DESKTOP = f'''[Desktop Entry]
 Type=Application
 Name=Maprisma Notifier
@@ -60,14 +63,6 @@ exec "$here/usr/bin/maprisma-notifier" "$@"
 '''
 
 
-def checked(path: Path, sha: str) -> Path:
-    if not path.is_file():
-        sys.exit(f'{path} is missing')
-    if hashlib.sha256(path.read_bytes()).hexdigest() != sha:
-        sys.exit(f'{path} is not the pinned file (SHA-256 differs)')
-    return path
-
-
 def version() -> str:
     return tomllib.loads((ROOT / 'Cargo.toml').read_text())['package']['version']
 
@@ -80,14 +75,16 @@ def install_file(src: Path, dst: Path, mode: int) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument('--tool', type=Path, default=TOOL)
-    parser.add_argument('--runtime', type=Path, default=RUNTIME)
+    parser.add_argument('--tool', type=Path, help='appimagetool (default: the pinned, checked one)')
+    parser.add_argument('--runtime', type=Path, help='type2 runtime (default: the pinned, checked one)')
     parser.add_argument('--skip-build', action='store_true')
     args = parser.parse_args()
 
     ver = version()
-    tool = checked(args.tool, TOOL_SHA) if args.tool == TOOL else args.tool
-    runtime = checked(args.runtime, RUNTIME_SHA) if args.runtime == RUNTIME else args.runtime
+    try:
+        tool, runtime = appimage.tools(args.tool, args.runtime)
+    except appimage.AppImageError as error:
+        sys.exit(f'Error: {error}')
 
     if not args.skip_build:
         subprocess.run(['cargo', 'build', '--release'], cwd=ROOT, check=True)
@@ -97,10 +94,10 @@ def main() -> None:
     dist.mkdir(exist_ok=True)
     out = dist / f'Maprisma-Notifier-{ver}-x86_64.AppImage'
 
-    with tempfile.TemporaryDirectory(prefix='appimage-', dir=dist) as temp:
-        appdir = Path(temp) / 'MaprismaNotifier.AppDir'
-        usr_bin = appdir / 'usr/bin'
-        usr_share = appdir / 'usr/share'
+    with tempfile.TemporaryDirectory(prefix='appimage-usr-', dir=dist) as temp:
+        usr = Path(temp) / 'usr'
+        usr_bin = usr / 'bin'
+        usr_share = usr / 'share'
         icons_dir = usr_share / 'icons/hicolor/scalable/apps'
         apps_dir = usr_share / 'applications'
 
@@ -115,25 +112,17 @@ def main() -> None:
         for icon in sorted((ROOT / 'data/icons').glob('*.svg')):
             install_file(icon, icons_dir / icon.name, 0o644)
         install_file(main_icon, icons_dir / f'{APP_ID}.svg', 0o644)
-        install_file(ROOT / 'LICENSE', usr_share / 'LICENSE', 0o644)
 
         apps_dir.mkdir(parents=True, exist_ok=True)
-        (apps_dir / f'{DESKTOP_ID}.desktop').write_text(DESKTOP)
-        (appdir / f'{DESKTOP_ID}.desktop').write_text(DESKTOP)
-        shutil.copy2(main_icon, appdir / f'{APP_ID}.svg')
-        (appdir / '.DirIcon').symlink_to(f'{APP_ID}.svg')
+        desktop = apps_dir / f'{DESKTOP_ID}.desktop'
+        desktop.write_text(DESKTOP)
+        try:
+            digest = appimage.build(out=out, desktop=desktop, icon=icons_dir / f'{APP_ID}.svg',
+                                    apprun=APPRUN, usr=usr, license_file=ROOT / 'LICENSE',
+                                    tool=tool, runtime=runtime)
+        except appimage.AppImageError as error:
+            sys.exit(f'Error: {error}')
 
-        apprun = appdir / 'AppRun'
-        apprun.write_text(APPRUN)
-        apprun.chmod(0o755)
-
-        out.unlink(missing_ok=True)
-        env = {**os.environ, 'ARCH': 'x86_64', 'APPIMAGE_EXTRACT_AND_RUN': '1'}
-        subprocess.run([str(tool), '--runtime-file', str(runtime), str(appdir), str(out)],
-                       env=env, check=True)
-
-    digest = hashlib.sha256(out.read_bytes()).hexdigest()
-    (dist / f'{out.name}.sha256').write_text(f'{digest}  {out.name}\n')
     print(f'\n{out}\nsha256 {digest}')
 
 
