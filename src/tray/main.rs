@@ -115,7 +115,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // Middle click.
                     Event::SecondaryActivate { .. } => Some(Action::ToggleDnd),
                     Event::Menu(id) => menu.activate(id),
-                    Event::Scroll { .. } => None,
+                    _ => None,
                 };
                 match action {
                     Some(Action::Language(index)) => {
