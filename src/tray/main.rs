@@ -51,6 +51,16 @@ async fn refresh(tray: &Tray) -> zbus::Result<model::Item> {
     .await?;
     Ok(menu)
 }
+/// What a tray event does: left click toggles the window, middle click do not disturb, a
+/// menu entry its action in [menu] (the app's menu as shown).
+fn action_of(event: Event, menu: &model::Item) -> Option<Action> {
+    match event {
+        Event::Activate { .. } => Some(Action::Activate),
+        Event::SecondaryActivate { .. } => Some(Action::ToggleDnd),
+        Event::Menu(id) => menu.activate(id),
+        _ => None,
+    }
+}
 fn open_manager() {
     if let Ok(mut child) = tokio::process::Command::new("maprisma-settings").args(["--page", "notifications"]).stdin(std::process::Stdio::null()).spawn() {
         tokio::spawn(async move {
@@ -110,14 +120,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Some(event) = events.recv() => {
-                let action = match event {
-                    Event::Activate { .. } => Some(Action::Activate),
-                    // Middle click.
-                    Event::SecondaryActivate { .. } => Some(Action::ToggleDnd),
-                    Event::Menu(id) => menu.activate(id),
-                    _ => None,
-                };
-                match action {
+                match action_of(event, &menu) {
                     Some(Action::Language(index)) => {
                         if let Some((code, _)) = language_options().get(index) {
                             let _ = set_language(code);
@@ -169,7 +172,12 @@ mod tests {
         let ours = model::menu(&shown);
         let menu = menu_of(&ours);
         assert_eq!(menu.children.len(), 7);
-        assert_eq!(menu.find(1).unwrap().label, ours.find(1).unwrap().label);
+        for id in [1, 2, 3, 4, 5, 6, 7, 10] {
+            let (a, b) = (menu.find(id).unwrap(), ours.find(id).unwrap());
+            assert_eq!((a.label.as_str(), a.enabled, a.children.len()), (b.label.as_str(), b.enabled, b.children.len()), "{id}");
+        }
+        assert!(menu.find(7).unwrap().enabled);
+        assert_eq!(menu.find(7).unwrap().kind, Kind::Normal);
         assert_eq!(menu.find(2).unwrap().kind, Kind::Check(true));
         assert_eq!(menu.find(5).unwrap().kind, Kind::Separator);
         assert_eq!(menu.find(6).unwrap().children.len(), ours.find(6).unwrap().children.len());
@@ -184,6 +192,24 @@ mod tests {
         assert_eq!(ours.activate(7), Some(Action::Quit));
         assert_eq!(ours.activate(10), Some(Action::Language(0)));
         assert_eq!(ours.activate(99), None);
+    }
+    #[test]
+    fn events_map_to_the_old_actions() {
+        maprisma_notifier::paths::test_roots();
+        let menu = model::menu(&model::Shown { any: true, ..Default::default() });
+        assert_eq!(action_of(Event::Activate { x: 1, y: 2 }, &menu), Some(Action::Activate));
+        assert_eq!(action_of(Event::SecondaryActivate { x: 1, y: 2 }, &menu), Some(Action::ToggleDnd));
+        assert_eq!(action_of(Event::Menu(1), &menu), Some(Action::Open));
+        assert_eq!(action_of(Event::Menu(2), &menu), Some(Action::ToggleDnd));
+        assert_eq!(action_of(Event::Menu(3), &menu), Some(Action::ClearAll));
+        assert_eq!(action_of(Event::Menu(7), &menu), Some(Action::Quit));
+        assert_eq!(action_of(Event::Menu(10), &menu), Some(Action::Language(0)));
+        assert_eq!(action_of(Event::Menu(99), &menu), None);
+        // Clear all disabled in the menu as shown: nothing.
+        assert_eq!(action_of(Event::Menu(3), &model::menu(&model::Shown::default())), None);
+        assert_eq!(action_of(Event::Scroll { delta: 1, orientation: "vertical".into() }, &menu), None);
+        assert_eq!(action_of(Event::MenuOpened(0), &menu), None);
+        assert_eq!(action_of(Event::MenuClosed(0), &menu), None);
     }
     #[test]
     fn the_look_follows_the_state() {
