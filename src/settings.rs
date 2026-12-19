@@ -52,7 +52,7 @@ impl Default for Settings {
             show_count: true,
             language: "system".into(),
             corners: "desktop".into(),
-            skin: "native".into(),
+            skin: maprisma_kit::skin::FOLLOW.into(),
             screenshot_key: true,
             notify_crashes: true,
             ai_helper: "auto".into(),
@@ -113,7 +113,7 @@ pub fn parse(value: &Value) -> Settings {
         show_count: flag("show_count", d.show_count),
         language: language.into(),
         corners: maprisma_kit::corners::normalize(value.get("corners").and_then(Value::as_str).unwrap_or("")).into(),
-        skin: maprisma_kit::skin::normalize(value.get(maprisma_kit::skin::KEY).and_then(Value::as_str).unwrap_or("")).into(),
+        skin: maprisma_kit::skin::normalize_app(value.get(maprisma_kit::skin::KEY).and_then(Value::as_str)).into(),
         screenshot_key: flag("screenshot_key", d.screenshot_key),
         notify_crashes: flag("notify_crashes", d.notify_crashes),
         ai_helper: value.get("ai_helper").and_then(Value::as_str).filter(|h| crate::helpers::valid_setting(h)).unwrap_or(&d.ai_helper).into(),
@@ -204,7 +204,7 @@ mod tests {
             "history_max": "many", "history_days": null, "muted_apps": "Firefox", "show_count": 0,
             "language": "xx", "corners": "wobbly", "skin": "neon", "screenshot_key": "no", "notify_crashes": "off",
             "ai_helper": "../x"});
-        assert_eq!(parse(&broken), Settings::default());
+        assert_eq!(parse(&broken), Settings { skin: "native".into(), ..Settings::default() });
     }
 
     #[test]
